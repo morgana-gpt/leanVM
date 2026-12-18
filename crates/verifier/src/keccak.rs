@@ -50,6 +50,34 @@ pub const RMFE_PROJECT: [u64; PACK] = [
     0x400000000000,
 ];
 
+/// Public byte order of exposed lane words. This is a keyed interface
+/// convention, never a prover-supplied runtime flag. The round circuit always
+/// uses the native little-endian Keccak bit positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeccakWordOrder {
+    LittleEndian,
+    BigEndianBytes,
+}
+
+impl KeccakWordOrder {
+    /// Native bit corresponding to one exposed word bit (and conversely).
+    /// Byte reversal flips only the three byte-index bits, not bits in a byte.
+    pub const fn native_bit_position(self, exposed_bit: usize) -> usize {
+        match self {
+            Self::LittleEndian => exposed_bit,
+            Self::BigEndianBytes => exposed_bit ^ 56,
+        }
+    }
+
+    /// The same involution converts exposed words to native lanes or back.
+    pub const fn convert_word(self, word: u64) -> u64 {
+        match self {
+            Self::LittleEndian => word,
+            Self::BigEndianBytes => word.swap_bytes(),
+        }
+    }
+}
+
 /// A batch: `2^log_steps` permutations, a state committed every `depth` rounds.
 #[derive(Clone, Copy, Debug)]
 pub struct KeccakShape {
@@ -248,6 +276,19 @@ pub fn verify_keccak(
     instance: &[E],
     output: &[E],
 ) -> Result<KeccakOpenings, VerifierError> {
+    verify_keccak_with_word_order(transcript, shape, instance, output, KeccakWordOrder::LittleEndian)
+}
+
+/// Ordered-word specialization. The caller must bind `word_order` in its
+/// public program key. Output words and returned endpoints use that order;
+/// all twelve round reductions retain the native Keccak bit convention.
+pub fn verify_keccak_with_word_order(
+    transcript: &mut Transcript,
+    shape: KeccakShape,
+    instance: &[E],
+    output: &[E],
+    word_order: KeccakWordOrder,
+) -> Result<KeccakOpenings, VerifierError> {
     // `replay_unchecked` reaches this with a child's announced shape, where the contract is an error and
     // never a panic. The pack bound is what keeps `pack_bits` below from underflowing.
     require(
@@ -259,9 +300,12 @@ pub fn verify_keccak(
     transcript.grind_check(grinding_bits((segment_bits + LANE_BITS) as u128))?;
     let segment = transcript.samples(segment_bits);
     let point = [&instance[PACK_BITS..], &segment[..]].concat();
-    // The first claim combines the output lanes as words: bit z of a word weighs x^z.
+    // The first claim uses the public packing basis: native bit z weighs X^z
+    // for LE, or X^(z XOR 56) for the separately keyed BE interface.
     let lanes = eq_kernel(&transcript.samples(LANE_BITS));
-    let weights = (0..BITS).map(|j| lanes[j / 64] * K(1 << (j % 64))).collect();
+    let weights = (0..BITS)
+        .map(|j| lanes[j / 64] * K(1 << word_order.native_bit_position(j % 64)))
+        .collect();
     let last = eq_kernel(&segment)[shape.segments() - 1] * dot(&lanes[..STATE_LANES], output);
     let committed = if shape.segments() > 1 {
         transcript.next_scalar()?
@@ -279,13 +323,17 @@ pub fn verify_keccak(
         claim = verify_layer(transcript, shape, step, &claim)?;
     }
 
-    // The committed outputs, whose instance weights are an eq already: slice 0 holds the slot's weight, the others x^z times it.
+    // The committed outputs have eq instance weights. The native bit whose
+    // public packing coefficient is one holds the scalar slot weight.
     let mut outputs = None;
     if shape.segments() > 1 {
         let (slot, weights, value) = open(transcript, shape, &first, 1, shape.segments() - 1, committed)?;
         let word = transcript.next_scalar()?;
         if transcript.checked() {
-            require(weights[0] * word == value, VerifierError::KeccakOutputOpening)?;
+            require(
+                weights[word_order.native_bit_position(0)] * word == value,
+                VerifierError::KeccakOutputOpening,
+            )?;
         }
         outputs = Some(([instance, &slot].concat(), word));
     }
@@ -294,8 +342,16 @@ pub fn verify_keccak(
     let (slot, weights, value) = open(transcript, shape, &claim, 0, shape.segments(), value)?;
     let slices = transcript.next_scalars(K_BITS)?;
     if transcript.checked() {
+        let input_value = match word_order {
+            KeccakWordOrder::LittleEndian => dot(&weights, &slices),
+            KeccakWordOrder::BigEndianBytes => weights
+                .iter()
+                .enumerate()
+                .map(|(native_bit, &weight)| weight * slices[word_order.native_bit_position(native_bit)])
+                .sum(),
+        };
         require(
-            multilinear_eval(&claim.mu, &low)? * dot(&weights, &slices) == value,
+            multilinear_eval(&claim.mu, &low)? * input_value == value,
             VerifierError::KeccakInputOpening,
         )?;
     }

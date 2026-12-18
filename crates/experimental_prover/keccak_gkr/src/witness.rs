@@ -420,6 +420,22 @@ impl Witness {
     /// - `committed` is laid out as `generate` writes it.
     /// - The blocks past the last input are the padding block.
     pub fn from_committed(shape: Shape, instances: usize, committed: &[F64]) -> Self {
+        Self::from_committed_with_word_order(
+            shape,
+            instances,
+            committed,
+            verifier::keccak::KeccakWordOrder::LittleEndian,
+        )
+    }
+
+    /// Rebuild native round layers from exposed words in a public byte order.
+    /// Midpoint/output commitments remain the caller's raw ordered words.
+    pub fn from_committed_with_word_order(
+        shape: Shape,
+        instances: usize,
+        committed: &[F64],
+        word_order: verifier::keccak::KeccakWordOrder,
+    ) -> Self {
         let n = shape.n();
         assert!(instances <= n && committed.len() >= STATE_LANES * n);
         let written = instances.div_ceil(BLOCK);
@@ -432,7 +448,7 @@ impl Witness {
             let mut inputs = vec![[0u64; STATE_LANES]; BLOCK];
             for (lane, column) in committed[..STATE_LANES * n].chunks_exact(n).enumerate() {
                 for (input, word) in inputs.iter_mut().zip(&column[g * BLOCK..][..BLOCK]) {
-                    input[lane] = word.0;
+                    input[lane] = word_order.convert_word(word.0);
                 }
             }
             // SAFETY: block `g` owns its slot.

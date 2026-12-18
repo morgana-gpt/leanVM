@@ -14,7 +14,7 @@ use primitives::hash::STATE_LANES;
 use primitives::hash::positions::iota_bit;
 use primitives::multilinear::{eq_table, interp, mle_eval, poly_eval};
 use primitives::transcript::ProverState;
-use verifier::keccak::{BITS, along};
+use verifier::keccak::{BITS, KeccakWordOrder, along};
 
 use crate::protocol::{Claim, dot};
 use crate::witness::{BLOCK_WORDS, Shape, Witness, words};
@@ -208,10 +208,11 @@ fn prove_rounds(
 }
 
 /// The weight a word-level claim puts on each slot of the committed segment outputs, every
-/// segment's but the last: what [`slot_weights`] gives its bit 0.
-fn word_weights(shape: Shape, claim: &Claim) -> Vec<F128> {
+/// segment's but the last: the native bit whose public packing coefficient is one.
+fn word_weights(shape: Shape, claim: &Claim, word_order: KeccakWordOrder) -> Vec<F128> {
     slot_weights(shape, claim, 1, shape.segments() - 1)
         .into_iter()
+        .skip(word_order.native_bit_position(0))
         .step_by(64)
         .collect()
 }
@@ -221,11 +222,21 @@ fn word_weights(shape: Shape, claim: &Claim) -> Vec<F128> {
 /// block, so the slots the claim puts no weight on are evaluated too: the spare ones past
 /// [`Shape::slots`] carry other columns (§cpu), and the fold that follows must see them.
 pub fn output_claim(shape: Shape, committed: &[F64], instance: &[F128], claim: &Claim) -> (Vec<F128>, F128) {
+    output_claim_with_word_order(shape, committed, instance, claim, KeccakWordOrder::LittleEndian)
+}
+
+pub fn output_claim_with_word_order(
+    shape: Shape,
+    committed: &[F64],
+    instance: &[F128],
+    claim: &Claim,
+    word_order: KeccakWordOrder,
+) -> (Vec<F128>, F128) {
     let n = shape.n();
     let words = parallel::map_collect(1 << shape.slot_log(), |slot| {
         mle_eval(&committed[slot * n..][..n], instance)
     });
-    let value = dot(&words, &word_weights(shape, claim));
+    let value = dot(&words, &word_weights(shape, claim, word_order));
     (words, value)
 }
 
@@ -236,10 +247,29 @@ pub fn open_outputs(
     shape: Shape,
     instance: &[F128],
     claim: &Claim,
-    mut value: F128,
+    value: F128,
     words: Vec<F128>,
 ) -> WordOpening {
-    let (word, _, slot) = prove_rounds(ps, words, word_weights(shape, claim), 1, F128::ONE, &mut value);
+    open_outputs_with_word_order(ps, shape, instance, claim, value, words, KeccakWordOrder::LittleEndian)
+}
+
+pub fn open_outputs_with_word_order(
+    ps: &mut ProverState,
+    shape: Shape,
+    instance: &[F128],
+    claim: &Claim,
+    mut value: F128,
+    words: Vec<F128>,
+    word_order: KeccakWordOrder,
+) -> WordOpening {
+    let (word, _, slot) = prove_rounds(
+        ps,
+        words,
+        word_weights(shape, claim, word_order),
+        1,
+        F128::ONE,
+        &mut value,
+    );
     let word = word[0];
     ps.add_scalar(word);
     WordOpening {
@@ -296,11 +326,21 @@ fn spare_slices(shape: Shape, committed: &[F64], instance: &[F128]) -> Vec<[F128
 
 /// Open the claim on the inputs: the instances of a pack first, then the slot.
 pub fn open_inputs(ps: &mut ProverState, witness: &Witness, committed: &[F64], claim: &Claim) -> Opening {
+    open_inputs_with_word_order(ps, witness, committed, claim, KeccakWordOrder::LittleEndian)
+}
+
+pub fn open_inputs_with_word_order(
+    ps: &mut ProverState,
+    witness: &Witness,
+    committed: &[F64],
+    claim: &Claim,
+    word_order: KeccakWordOrder,
+) -> Opening {
     let shape = witness.shape;
     let pack = &claim.point[..shape.pack_vars()];
     let folded = fold_packs(witness, pack);
     let _span = tracing::info_span!("Opening SC").entered();
-    let weights = slot_weights(shape, claim, 0, shape.segments());
+    let mut weights = slot_weights(shape, claim, 0, shape.segments());
     // Per instance of a pack, the weighted sum over slots and positions.
     let per_instance: Vec<F128> = (0..16)
         .map(|i| {
@@ -326,6 +366,26 @@ pub fn open_inputs(ps: &mut ProverState, witness: &Witness, committed: &[F64], c
         .enumerate()
     {
         at_instance[(shape.slots() + slot) * 64..][..64].copy_from_slice(&slices);
+    }
+    if word_order == KeccakWordOrder::BigEndianBytes {
+        // State rows came from native round bits. Spare rows came directly
+        // from the exposed committed stack and already have raw word order.
+        for row in at_instance.as_chunks_mut::<64>().0.iter_mut().take(shape.slots()) {
+            for bit in 0..64 {
+                let other = word_order.native_bit_position(bit);
+                if bit < other {
+                    row.swap(bit, other);
+                }
+            }
+        }
+        for row in weights.as_chunks_mut::<64>().0 {
+            for bit in 0..64 {
+                let other = word_order.native_bit_position(bit);
+                if bit < other {
+                    row.swap(bit, other);
+                }
+            }
+        }
     }
     let (slices, _, slot) = prove_rounds(ps, at_instance, weights, 64, mu[0], &mut value);
     ps.add_scalars(&slices);

@@ -103,8 +103,8 @@ use primitives::field::{F64, F128, F128Unreduced};
 use primitives::hash::STATE_LANES;
 use primitives::multilinear::eq_table;
 use primitives::transcript::ProverState;
-use protocol::{Claim, dot, first_claim};
-use verifier::keccak::LANE_BITS;
+use protocol::{Claim, dot, first_claim, first_claim_with_word_order};
+use verifier::keccak::{KeccakWordOrder, LANE_BITS};
 
 mod basis;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "pclmulqdq"))]
@@ -201,10 +201,21 @@ impl OutputClaim {
 
 /// The first claim, valued at the last segment's part only: the caller's lanes, at the claim's
 /// segment and lane weights.
-fn first(shape: Shape, output: &OutputClaim, segment: Vec<F128>, r_lane: &[F128]) -> Claim {
+fn first(
+    shape: Shape,
+    output: &OutputClaim,
+    segment: Vec<F128>,
+    r_lane: &[F128],
+    word_order: KeccakWordOrder,
+) -> Claim {
     assert_eq!(output.instance.len(), shape.n_log);
     let point = [&output.instance[4..], &segment[..]].concat();
-    let mut claim = first_claim(shape, &output.instance[..4], point, r_lane);
+    let mut claim = match word_order {
+        KeccakWordOrder::LittleEndian => first_claim(shape, &output.instance[..4], point, r_lane),
+        KeccakWordOrder::BigEndianBytes => {
+            first_claim_with_word_order(shape, &output.instance[..4], point, r_lane, word_order)
+        }
+    };
     let last = eq_table(&segment)[shape.segments() - 1];
     claim.value = last * dot(&eq_table(r_lane)[..STATE_LANES], &output.lanes);
     claim
@@ -216,6 +227,19 @@ impl Witness {
     /// all, not just the states [`Witness::generate`] wrote: the openings it leaves are claims
     /// on all of it, so they fold whatever rides those slots (§cpu).
     pub fn prove(&self, ps: &mut ProverState, committed: &[F64], output: &OutputClaim) -> Openings {
+        self.prove_with_word_order(ps, committed, output, KeccakWordOrder::LittleEndian)
+    }
+
+    /// Prove native Keccak rounds with a separately keyed exposed word order.
+    /// The caller must use the matching native witness construction, output
+    /// packing and verifier entry point, and bind the order in its program key.
+    pub fn prove_with_word_order(
+        &self,
+        ps: &mut ProverState,
+        committed: &[F64],
+        output: &OutputClaim,
+        word_order: KeccakWordOrder,
+    ) -> Openings {
         let shape = self.shape;
         assert_eq!(
             committed.len(),
@@ -225,10 +249,14 @@ impl Witness {
         // One message: the first claim is multilinear in the segment and lane coordinates.
         ps.grind(fiat_shamir::grinding_bits((shape.seg_log() + LANE_BITS) as u128));
         let (segment, r_lane) = (ps.sample_vec(shape.seg_log()), ps.sample_vec(LANE_BITS));
-        let mut first = first(shape, output, segment, &r_lane);
+        let mut first = first(shape, output, segment, &r_lane, word_order);
         let instance = &output.instance;
-        let (folded, committed_value) =
-            tracing::info_span!("Outputs").in_scope(|| open::output_claim(shape, committed, instance, &first));
+        let (folded, committed_value) = tracing::info_span!("Outputs").in_scope(|| match word_order {
+            KeccakWordOrder::LittleEndian => open::output_claim(shape, committed, instance, &first),
+            KeccakWordOrder::BigEndianBytes => {
+                open::output_claim_with_word_order(shape, committed, instance, &first, word_order)
+            }
+        });
         if shape.segments() > 1 {
             ps.add_scalar(committed_value);
         }
@@ -241,9 +269,18 @@ impl Witness {
                 .in_scope(|| prover::prove_layer(ps, self, &mut scratch, step, &claim));
         }
         let _span = tracing::info_span!("Openings").entered();
-        let outputs =
-            (shape.segments() > 1).then(|| open::open_outputs(ps, shape, instance, &first, committed_value, folded));
-        let inputs = open::open_inputs(ps, self, committed, &claim);
+        let outputs = (shape.segments() > 1).then(|| match word_order {
+            KeccakWordOrder::LittleEndian => open::open_outputs(ps, shape, instance, &first, committed_value, folded),
+            KeccakWordOrder::BigEndianBytes => {
+                open::open_outputs_with_word_order(ps, shape, instance, &first, committed_value, folded, word_order)
+            }
+        });
+        let inputs = match word_order {
+            KeccakWordOrder::LittleEndian => open::open_inputs(ps, self, committed, &claim),
+            KeccakWordOrder::BigEndianBytes => {
+                open::open_inputs_with_word_order(ps, self, committed, &claim, word_order)
+            }
+        };
         Openings { outputs, inputs }
     }
 }
