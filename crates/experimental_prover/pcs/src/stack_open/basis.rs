@@ -86,6 +86,31 @@ fn point_factors(point: &[F128], offset: usize, bits: usize) -> Vec<Factor> {
         .collect()
 }
 
+/// Input maps with the same entire lane weight have the same 128 projection
+/// functions. Their high-lane coefficients can therefore share columns.
+/// Keep the support extent and offset explicit: equal in-range factors alone
+/// must not equate a short supported block with a longer block.
+pub(super) fn ring_groups(points: &[&[F128]], offset: usize, bits: usize, lane_vars: usize) -> Vec<usize> {
+    let mut patterns: Vec<(Vec<Factor>, usize, usize)> = Vec::new();
+    points
+        .iter()
+        .map(|point| {
+            let factors = point_factors(point, offset, bits);
+            let key = (
+                factors[..lane_vars].to_vec(),
+                point.len().min(lane_vars),
+                offset & ((1usize << lane_vars) - 1),
+            );
+            if let Some(group) = patterns.iter().position(|pattern| *pattern == key) {
+                group
+            } else {
+                patterns.push(key);
+                patterns.len() - 1
+            }
+        })
+        .collect()
+}
+
 /// The claims that share one low factor list `pi`, and `pi`'s form.
 struct Pattern {
     factors: Vec<Factor>,
@@ -539,17 +564,26 @@ pub(super) fn initial_basis(
             .map(|h| pattern.claims.iter().any(|&c| gamma(c)[h] != F128::ZERO))
             .collect();
     }
+    let group_ids = ring_groups(
+        &rings.iter().map(RingWeight::point).collect::<Vec<_>>(),
+        ring.offset,
+        bits,
+        lane_vars,
+    );
     for (i, weight) in rings.iter().enumerate() {
         let factors = point_factors(weight.point(), ring.offset, bits);
         let (low, rest) = factors.split_at(low_vars);
         let (mid, lane) = rest.split_at(lane_vars - low_vars);
-        terms.rings.push(Ring {
-            fold: BitFold::new(&table(low)),
-            e_hi: table(mid),
-            point: weight.point().to_vec(),
-            x_offset: ring.offset & (block - 1),
-            first: claims.len() + DEGREE_E * i,
-        });
+        let group = group_ids[i];
+        if group == terms.rings.len() {
+            terms.rings.push(Ring {
+                fold: BitFold::new(&table(low)),
+                e_hi: table(mid),
+                point: weight.point().to_vec(),
+                x_offset: ring.offset & (block - 1),
+                first: claims.len() + DEGREE_E * group,
+            });
+        }
         extend_table(&mut lanes, lane);
     }
 
@@ -560,11 +594,12 @@ pub(super) fn initial_basis(
         for (c, slot) in row[..claims.len()].iter_mut().enumerate() {
             *slot = weight_of(c);
         }
-        for (i, (weight, ring)) in rings.iter().zip(&terms.rings).enumerate() {
+        for (i, weight) in rings.iter().enumerate() {
+            let ring = &terms.rings[group_ids[i]];
             let s = weight_of(claims.len() + i);
             if s != F128::ZERO {
                 for (w, slot) in row[ring.first..ring.first + DEGREE_E].iter_mut().enumerate() {
-                    *slot = weight.apply(coordinate_basis(w) * s);
+                    *slot += weight.apply(coordinate_basis(w) * s);
                 }
             }
         }

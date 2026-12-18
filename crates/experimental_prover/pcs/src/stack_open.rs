@@ -132,6 +132,46 @@ pub struct AdditivePointWeight {
     pub coordinate_images: [F128; 128],
 }
 
+/// Public factor geometry of one direct opening, including its OOD point.
+/// The payload is just the initial A matrix, not total or peak allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FactoredBasisGeometry {
+    pub point_terms: usize,
+    pub input_additive_maps: usize,
+    pub additive_groups: usize,
+    pub scalar_terms: usize,
+    pub lane_rows: usize,
+    pub a_payload_bytes: usize,
+}
+
+pub fn factored_basis_geometry(
+    log_n: usize,
+    config: &WhirConfig,
+    points: &[ScaledPointWeight],
+    additive: &[AdditivePointWeight],
+) -> FactoredBasisGeometry {
+    assert!(points.iter().all(|term| term.point.len() == log_n));
+    assert!(additive.iter().all(|term| term.point.len() == log_n));
+    let groups = basis::ring_groups(
+        &additive.iter().map(|term| term.point.as_slice()).collect::<Vec<_>>(),
+        0,
+        log_n,
+        log_n - config.folds[0],
+    );
+    let additive_groups = groups.iter().max().map_or(0, |group| group + 1);
+    let point_terms = points.len() + 1;
+    let scalar_terms = point_terms + 128 * additive_groups;
+    let lane_rows = 1usize << config.folds[0];
+    FactoredBasisGeometry {
+        point_terms,
+        input_additive_maps: additive.len(),
+        additive_groups,
+        scalar_terms,
+        lane_rows,
+        a_payload_bytes: lane_rows * scalar_terms * std::mem::size_of::<F128>(),
+    }
+}
+
 /// Open one already-bound linear functional against the committed K stack,
 /// using the same factored lane-projection/WHIR kernels as mixed openings.
 /// No dense stack-weight table or preliminary full-stack sumcheck is built.
