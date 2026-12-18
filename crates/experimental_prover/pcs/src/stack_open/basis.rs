@@ -185,6 +185,9 @@ pub(crate) struct Terms {
     ranges: Vec<std::ops::Range<usize>>,
     patterns: Vec<Pattern>,
     rings: Vec<Ring>,
+    /// Coordinate selectors for every word in a lane. These optional final
+    /// columns project the witness by direct copying rather than bit folding.
+    identity: bool,
     /// Tags the stack's blocks of `2^low_vars` words that equal their predecessor, or is empty.
     repeats: Vec<bool>,
 }
@@ -202,6 +205,10 @@ impl Terms {
     }
 
     pub(crate) fn n_terms(&self) -> usize {
+        self.identity_start() + if self.identity { 1 << self.lane_vars } else { 0 }
+    }
+
+    fn identity_start(&self) -> usize {
         self.n_claims() + DEGREE_E * self.rings.len()
     }
 
@@ -218,6 +225,7 @@ impl Terms {
                 .iter()
                 .filter(|ring| live[ring.first..ring.first + DEGREE_E].contains(&true))
                 .collect(),
+            identity: self.identity && live[self.identity_start()..].contains(&true),
         }
     }
 
@@ -248,11 +256,11 @@ impl Terms {
             let mut projections: Vec<Option<Projection>> = (0..slots).map(|_| None).collect();
             task(lane, blocks.clone(), &mut |slot, start, words, repeats| {
                 let live = &lives[slot];
-                if live.patterns.is_empty() && live.rings.is_empty() {
+                if live.patterns.is_empty() && live.rings.is_empty() && !live.identity {
                     return;
                 }
                 projections[slot]
-                    .get_or_insert_with(|| Projection::new(live, blocks.clone()))
+                    .get_or_insert_with(|| Projection::new(live, blocks.clone(), self.low_vars))
                     .feed(self, live, start, words, repeats);
             });
             // Only the slots that projected something, so the sum below skips the others.
@@ -354,6 +362,12 @@ impl Terms {
                             weight.add_chunk(lo - offset, &mut out[lo - h * block..hi - h * block]);
                         }
                     }
+                    if self.identity {
+                        let first = self.identity_start() + h * block;
+                        for (out, &coefficient) in out.iter_mut().zip(&a[first..first + block]) {
+                            *out += coefficient;
+                        }
+                    }
                 });
             })
         }
@@ -368,6 +382,7 @@ pub(crate) const SWEEP: usize = 32;
 struct Live<'a> {
     patterns: Vec<&'a Pattern>,
     rings: Vec<&'a Ring>,
+    identity: bool,
 }
 
 /// `P(l, .)` of one lane over a range of its blocks, fed the blocks in order.
@@ -382,22 +397,34 @@ struct Projection {
     dots: Vec<Option<F128>>,
     folds: Vec<Option<[F128; ROWS]>>,
     masses: Vec<F128>,
+    identity: Vec<F128>,
 }
 
 impl Projection {
-    fn new(live: &Live, blocks: std::ops::Range<usize>) -> Self {
+    fn new(live: &Live, blocks: std::ops::Range<usize>, low_vars: usize) -> Self {
         Self {
             q: vec![F128::ZERO; blocks.len() * live.patterns.len()],
             sigmas: vec![F128::ZERO; ROWS * live.rings.len()],
             dots: vec![None; live.patterns.len()],
             folds: vec![None; live.rings.len()],
             masses: vec![F128::ZERO; live.rings.len()],
+            identity: if live.identity {
+                vec![F128::ZERO; blocks.len() << low_vars]
+            } else {
+                vec![]
+            },
             blocks,
         }
     }
 
     /// Feeds `words`, which start at block `start` of the lane, with their repeat tags.
     fn feed(&mut self, terms: &Terms, live: &Live, start: usize, words: &[F64], repeats: &[bool]) {
+        if live.identity {
+            let offset = (start - self.blocks.start) << terms.low_vars;
+            for (out, &word) in self.identity[offset..offset + words.len()].iter_mut().zip(words) {
+                *out = F128::from(word);
+            }
+        }
         match terms.low_vars {
             6 => self.sweep::<8>(terms, live, start, words, repeats),
             7 => self.sweep::<16>(terms, live, start, words, repeats),
@@ -465,6 +492,10 @@ impl Projection {
     /// Adds the projection to `row`.
     fn finish(mut self, terms: &Terms, live: &Live, row: &mut [F128]) {
         flush(&mut self.folds, &mut self.masses, &mut self.sigmas);
+        if live.identity {
+            let first = terms.identity_start() + (self.blocks.start << terms.low_vars);
+            row[first..first + self.identity.len()].copy_from_slice(&self.identity);
+        }
         // `P(l, c) = sum_h gamma_c(h) * Q(h)` over the claim's blocks.
         let mine = &self.blocks;
         for (pattern, q) in live.patterns.iter().zip(self.q.chunks_exact(mine.len())) {
@@ -523,6 +554,7 @@ pub(super) fn initial_basis(
         ranges: Vec::new(),
         patterns: Vec::new(),
         rings: Vec::new(),
+        identity: false,
         // Padding repeats blocks, which the stack's projection skips.
         repeats: if low_vars == LOW_VARS {
             tracing::info_span!("Repeats").in_scope(|| equal_blocks(stack))
@@ -605,4 +637,48 @@ pub(super) fn initial_basis(
         }
     }
     InitialBasis { a, n_terms, terms }
+}
+
+/// The public transparent coefficient prefix as coordinate-selector weights,
+/// with an ordinary OOD point retained as a separate factored term. No witness
+/// value is used to select or construct the basis.
+pub(super) fn identity_basis(
+    stack: &[F64],
+    log_n: usize,
+    lane_vars: usize,
+    coefficients: Vec<F128>,
+    ood: &StackClaim,
+    lambda: F128,
+) -> InitialBasis {
+    assert!(coefficients.len() <= 1usize << log_n);
+    let ring = RingSwitchOpen {
+        offset: 0,
+        claims: vec![],
+    };
+    let mut basis = initial_basis(
+        stack,
+        log_n,
+        lane_vars,
+        std::slice::from_ref(ood),
+        &[lambda],
+        &ring,
+        &[],
+    );
+    let lane_words = 1usize << lane_vars;
+    let rows = 1usize << (log_n - lane_vars);
+    basis.terms.identity = true;
+    let terms = basis.terms.n_terms();
+    let mut a = vec![F128::ZERO; rows * terms];
+    for (lane, row) in a.chunks_exact_mut(terms).enumerate() {
+        row[0] = basis.a[lane];
+        let start = lane * lane_words;
+        let end = coefficients.len().min(start + lane_words);
+        if start < end {
+            row[1..1 + end - start].copy_from_slice(&coefficients[start..end]);
+        }
+    }
+    drop(coefficients);
+    basis.a = a;
+    basis.n_terms = terms;
+    basis
 }

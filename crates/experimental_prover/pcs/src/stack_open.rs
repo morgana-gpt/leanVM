@@ -152,24 +152,70 @@ pub fn factored_basis_geometry(
 ) -> FactoredBasisGeometry {
     assert!(points.iter().all(|term| term.point.len() == log_n));
     assert!(additive.iter().all(|term| term.point.len() == log_n));
-    let groups = basis::ring_groups(
-        &additive.iter().map(|term| term.point.as_slice()).collect::<Vec<_>>(),
-        0,
+    factored_basis_geometry_from_points(
         log_n,
-        log_n - config.folds[0],
-    );
+        config,
+        points.len(),
+        &additive.iter().map(|term| term.point.as_slice()).collect::<Vec<_>>(),
+    )
+}
+
+/// Allocation geometry uses only public points and dimensions, never map
+/// coefficients or witness words. `point_terms` excludes the OOD point.
+pub fn factored_basis_geometry_from_points(
+    log_n: usize,
+    config: &WhirConfig,
+    point_terms: usize,
+    additive_points: &[&[F128]],
+) -> FactoredBasisGeometry {
+    assert!(additive_points.iter().all(|point| point.len() == log_n));
+    let groups = basis::ring_groups(additive_points, 0, log_n, log_n - config.folds[0]);
     let additive_groups = groups.iter().max().map_or(0, |group| group + 1);
-    let point_terms = points.len() + 1;
+    let point_terms = point_terms + 1;
     let scalar_terms = point_terms + 128 * additive_groups;
     let lane_rows = 1usize << config.folds[0];
     FactoredBasisGeometry {
         point_terms,
-        input_additive_maps: additive.len(),
+        input_additive_maps: additive_points.len(),
         additive_groups,
         scalar_terms,
         lane_rows,
         a_payload_bytes: lane_rows * scalar_terms * std::mem::size_of::<F128>(),
     }
+}
+
+/// The same bound linear-functional opening with an exact coordinate-selector
+/// basis for the coefficient prefix. This internal representation has one
+/// scalar column per word within a lane and one factored OOD column. The
+/// caller's verifier still evaluates the original transparent coefficient MLE.
+/// Coefficients, target and commitment must already be bound before entry.
+/// There is no preliminary full-stack sumcheck or new verifier message.
+pub fn open_dense_linear_whir_stacked(
+    ps: &mut ProverState,
+    log_n: usize,
+    stack: Vec<F64>,
+    prover_data: ProverData,
+    config: &WhirConfig,
+    coefficients: Vec<F128>,
+    target: F128,
+    ood: &StackClaim,
+) {
+    assert!(coefficients.len() <= 1usize << log_n);
+    assert!(ood.range().1 <= 1usize << log_n);
+    ps.grind(BATCH_GRINDING_BITS);
+    let lambda = ps.sample();
+    let lane_vars = log_n - config.folds[0];
+    let initial_basis = tracing::info_span!("Identity linear basis")
+        .in_scope(|| basis::identity_basis(&stack, log_n, lane_vars, coefficients, ood, lambda));
+    super::whir::recursive_prover_with_prepared_basis(
+        config,
+        log_n,
+        stack,
+        initial_basis,
+        target + lambda * ood.value(),
+        prover_data,
+        ps,
+    );
 }
 
 /// Open one already-bound linear functional against the committed K stack,
