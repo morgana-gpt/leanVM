@@ -8,14 +8,14 @@ publish = false
 workspace = true
 
 [dependencies]
-parallel = { package = "experimental_parallel", path = "../parallel" }
-primitives = { package = "experimental_primitives", path = "../primitives" }
-fiat_shamir = { package = "fiat_shamir_prover", path = "../../fiat_shamir_prover" }
+parallel = { package = "experimental_parallel", git = "https://github.com/morgana-proofs/leanVM", rev = "14dd27313b57f291d5480d2b0fdfbb2c55f55314" }
+primitives = { package = "experimental_primitives", git = "https://github.com/morgana-proofs/leanVM", rev = "14dd27313b57f291d5480d2b0fdfbb2c55f55314" }
+fiat_shamir = { package = "fiat_shamir_prover", git = "https://github.com/morgana-proofs/leanVM", rev = "14dd27313b57f291d5480d2b0fdfbb2c55f55314" }
 tracing.workspace = true
-verifier.workspace = true
+verifier = { git = "https://github.com/morgana-proofs/leanVM", rev = "14dd27313b57f291d5480d2b0fdfbb2c55f55314" }
 
 [dev-dependencies]
-primitives = { package = "experimental_primitives", path = "../primitives", features = ["test-util"] }
+primitives = { package = "experimental_primitives", git = "https://github.com/morgana-proofs/leanVM", rev = "14dd27313b57f291d5480d2b0fdfbb2c55f55314", features = ["test-util"] }
 rand.workspace = true
 allocator.workspace = true
 bench_harness.workspace = true
