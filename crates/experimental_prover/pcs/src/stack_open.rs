@@ -202,8 +202,10 @@ pub fn open_dense_linear_whir_stacked(
 ) {
     assert!(coefficients.len() <= 1usize << log_n);
     assert!(ood.range().1 <= 1usize << log_n);
-    ps.grind(BATCH_GRINDING_BITS);
-    let lambda = ps.sample();
+    let lambda = tracing::info_span!("Direct OOD batching grind").in_scope(|| {
+        ps.grind(BATCH_GRINDING_BITS);
+        ps.sample()
+    });
     let lane_vars = log_n - config.folds[0];
     let initial_basis = tracing::info_span!("Identity linear basis")
         .in_scope(|| basis::identity_basis(&stack, log_n, lane_vars, coefficients, ood, lambda));
@@ -245,8 +247,10 @@ pub fn open_factored_whir_stacked(
     assert!(additive_weights.iter().all(|term| term.point.len() == log_n));
     assert!(ood.range().1 <= 1usize << log_n);
     // Every input to the functional and the OOD claim is fixed before lambda.
-    ps.grind(BATCH_GRINDING_BITS);
-    let lambda = ps.sample();
+    let lambda = tracing::info_span!("Direct OOD batching grind").in_scope(|| {
+        ps.grind(BATCH_GRINDING_BITS);
+        ps.sample()
+    });
     let mut claims: Vec<_> = point_weights
         .iter()
         .map(|term| StackClaim::Point {
